@@ -27,8 +27,9 @@ from app.multipart import MultipartError, parse_multipart  # noqa: E402
 from app.webapp import Application  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-GOOD_SAMPLE = os.path.join(ROOT, "samples", "sample_gbk_96MiB.zip")
-BAD_SAMPLE = os.path.join(ROOT, "samples", "sample_gbk_96MiB_corrupt.zip")
+GOOD_SAMPLE = os.path.join(ROOT, "samples", "sample_mixed_96MiB.zip")
+BAD_SAMPLE = os.path.join(ROOT, "samples", "sample_mixed_96MiB_corrupt.zip")
+BAD_DIR = os.path.join(ROOT, "samples", "bad")
 
 LOCAL_SIG = b"PK\x03\x04"
 CD_SIG = b"PK\x01\x02"
@@ -116,7 +117,7 @@ class ZipxTests(unittest.TestCase):
             zipx.verify_entries(BAD_SAMPLE, entries, "gbk")
         self.assertEqual(len(ctx.exception.failures), 1)
         fail = ctx.exception.failures[0]
-        self.assertEqual(fail.entry_index, 11)
+        self.assertEqual(fail.entry_index, 0)
         self.assertIn("CRC", str(fail))
 
     def test_conversion_byte_identical_and_utf8(self):
@@ -134,6 +135,7 @@ class ZipxTests(unittest.TestCase):
             self.assertEqual(len(infos), 12)
             for info in infos:
                 self.assertTrue(info.flag_bits & 0x800, "输出 ZIP 页名必须带 UTF-8 标志")
+                self.assertFalse(info.flag_bits & 0x0008, "输出不得使用数据描述符")
             self.assertEqual(z.namelist()[6], "重名页-第二份.txt")
             self.assertEqual(len(set(z.namelist())), 12)
             # 逐字节内容比对：zipfile 无法按索引读重名条目，改用自定义引擎按偏移比对
@@ -148,7 +150,30 @@ class ZipxTests(unittest.TestCase):
                     got = z.read(info)
                     self.assertEqual(got, expected, f"第 {i + 1} 页内容不一致")
                     self.assertEqual(info.CRC, entry.crc32)
-                    self.assertEqual(info.compress_type, entry.method)
+                    # 单页压缩后不超原条目与解压长度（可压的 Stored 页可转为 Deflate）
+                    self.assertLessEqual(info.compress_size, entry.compressed_size)
+                    self.assertLessEqual(info.compress_size, entry.uncompressed_size)
+            # 总大小不超过 36 MiB；可压 Stored 页转成 Deflate，32 MiB 不可压页保持 Stored
+            self.assertLessEqual(os.path.getsize(out), 36 * 1024 * 1024)
+            self.assertEqual(infos[0].compress_type, zipx.METHOD_DEFLATED)
+            self.assertEqual(infos[10].compress_type, zipx.METHOD_STORED)
+            self.assertEqual(infos[10].file_size, 32 * 1024 * 1024)
+
+    def test_local_headers_carry_sizes_without_descriptors(self):
+        out = self._p("hdr.zip")
+        entries = zipx.parse_zip(GOOD_SAMPLE)
+        names = [f"p{i}.bin" for i in range(len(entries))]
+        zipx.write_utf8_zip(GOOD_SAMPLE, entries, names, out)
+        out_entries = zipx.parse_zip(out)
+        with open(out, "rb") as f:
+            for e in out_entries:
+                f.seek(e.local_header_offset)
+                hdr = struct.unpack("<4sHHHHHIIIHH", f.read(30))
+                flags = hdr[2]
+                self.assertFalse(flags & 0x0008, "本地头不得带数据描述符")
+                self.assertEqual(hdr[6], e.crc32)
+                self.assertEqual(hdr[7], e.compressed_size)
+                self.assertEqual(hdr[8], e.uncompressed_size)
 
     def test_cp437_and_utf8_flagged_entries(self):
         p = self._p("mixed.zip")
@@ -282,6 +307,72 @@ class ZipxTests(unittest.TestCase):
         self.assertIn("空字节", zipx.validate_new_name("a\x00b", 1))
         long_name = "页" * 30000
         self.assertIn("65535", zipx.validate_new_name(long_name, 0))
+
+    # ---------------------------------------------------------- 坏包样本逐类
+
+    def _bad(self, name):
+        return os.path.join(BAD_DIR, name)
+
+    def _assert_bad(self, name, needle):
+        try:
+            entries = zipx.parse_zip(self._bad(name))
+            zipx.verify_entries(self._bad(name), entries, "gbk")
+        except zipx.ZipError as exc:
+            message = str(exc)
+        except zipx.EntryErrorGroup as exc:
+            message = "; ".join(str(x) for x in exc.failures)
+        else:
+            self.fail(f"{name} 应被拒绝但通过了校验")
+        self.assertIn(needle, message, f"{name} 报错不够明确：{message}")
+
+    def test_bad_magic_samples(self):
+        self._assert_bad("bad_magic.zip", "本地文件头签名损坏")
+        self._assert_bad("bad_magic_cd.zip", "中心目录包头签名损坏")
+
+    def test_truncation_samples(self):
+        self._assert_bad("truncated.zip", "EOCD")
+        self._assert_bad("truncated_data.zip", "超出")
+
+    def test_crc_samples(self):
+        self._assert_bad("bad_crc_stored.zip", "CRC")
+        self._assert_bad("bad_crc_deflate.zip", "Deflate")
+
+    def test_local_vs_central_mismatch(self):
+        self._assert_bad("bad_local_vs_cd.zip", "不一致")
+
+    def test_overlap_entries(self):
+        self._assert_bad("overlap_entries.zip", "重叠")
+
+    def test_deflate_oversize_and_trailing(self):
+        self._assert_bad("deflate_oversize.zip", "超过")
+        self._assert_bad("deflate_trailing.zip", "尾随")
+
+    def test_deflate_bomb_memory_bounded(self):
+        # 声明解压 100 字节，实际流可解出数百 MB：必须及时报错且不膨胀内存
+        import resource
+        co = zlib.compressobj(9, zlib.DEFLATED, -15)
+        comp = co.compress(b"\x00" * 50_000_000) + co.flush()
+        p = self._p("bomb.zip")
+        name = b"bomb.bin"
+        with open(p, "wb") as f:
+            crc = zlib.crc32(b"\x00" * 100) & 0xFFFFFFFF
+            off = f.tell()
+            f.write(struct.pack("<4sHHHHHIIIHH", LOCAL_SIG, 20, 0, 8, 0, 0x21,
+                                crc, len(comp), 100, len(name), 0))
+            f.write(name + comp)
+            cd = f.tell()
+            f.write(struct.pack("<4sHHHHHHIIIHHHHHII", CD_SIG, 0x0314, 20, 0, 8,
+                                0, 0x21, crc, len(comp), 100, len(name),
+                                0, 0, 0, 0, 0, off))
+            f.write(name)
+            f.write(struct.pack("<4sHHHHIIH", EOCD_SIG, 0, 0, 1, 1,
+                                f.tell() - cd, cd, 0))
+        before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        entries = zipx.parse_zip(p)
+        with self.assertRaises(zipx.EntryErrorGroup):
+            zipx.verify_entries(p, entries, "gbk")
+        growth_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - before
+        self.assertLess(growth_kb, 8 * 1024, f"解压炸弹导致内存增长 {growth_kb} KiB")
 
 
 class MultipartTests(unittest.TestCase):

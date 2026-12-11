@@ -4,8 +4,15 @@
   GET  /                     上传表单
   POST /analyze              接收 ZIP，结构校验 + CRC 流式校验，进入改名页
   GET  /session/<id>         回看改名页（可用 ?enc=gbk|cp437 切换候选编码）
-  POST /convert              校验新页名唯一性，生成 UTF-8 新 ZIP 并下载
-  GET  /health               健康检查
+  POST /convert              校验新页名唯一性，流式生成并下载 UTF-8 新 ZIP
+  GET  /health               健康检查（不访问磁盘/会话，任何耗时请求下都可立即响应）
+
+存储模型：
+- 上传的原始 ZIP 只在 /analyze 期间存在；校验完成后立即重写为一份**规范化
+  压缩数据包**（archive.bin，Stored 页可压时转为 Deflate），然后删除原包。
+  因此会话不再占用原包体积，后续改编码、改名都只改页名，复用同一份数据包。
+- 下载不再落成品文件，而是从数据包逐块拼装 ZIP 字节流式回传；多个下载各自
+  独立读取数据包，互不影响，也不会为每路下载额外占用磁盘。
 """
 
 from __future__ import annotations
@@ -25,6 +32,7 @@ from .zipx import Entry, EntryErrorGroup, ZipError
 MAX_UPLOAD_BYTES = 512 * 1024 * 1024
 SESSION_TTL_SECONDS = 3600
 UPLOAD_NAME = "upload.zip"
+ARCHIVE_NAME = "archive.bin"
 META_NAME = "meta.json"
 
 
@@ -54,6 +62,11 @@ class AppConfig:
 # ---------------------------------------------------------------- 序列化辅助
 
 def entry_to_dict(e: Entry) -> dict:
+    """序列化规范化数据包中的条目。
+
+    页码/CRC/解压长度与原条目一致；编辑页据此展示页数、尺寸与 CRC，
+    下载时据此从数据包定位压缩字节。
+    """
     return {
         "index": e.index,
         "raw_name": e.raw_name.hex(),
@@ -82,14 +95,26 @@ def entry_from_dict(d: dict) -> Entry:
 
 
 def save_meta(session_path: str, meta: dict) -> None:
-    tmp = os.path.join(session_path, META_NAME + ".tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(meta, f, ensure_ascii=False)
-    os.replace(tmp, os.path.join(session_path, META_NAME))
+    # 唯一临时名：同一会话被并发改写编码时不会互相踩踏
+    import tempfile
+    fd, tmp = tempfile.mkstemp(prefix=META_NAME + ".", suffix=".tmp",
+                               dir=session_path)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(meta, f, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, os.path.join(session_path, META_NAME))
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def load_meta(cfg: AppConfig, session_id: str) -> dict | None:
-    if not session_id or not all(c in "0123456789abcdef" for c in session_id):
+    if not session_id or len(session_id) != 32 or not all(c in "0123456789abcdef" for c in session_id):
         return None
     path = os.path.join(cfg.session_dir, session_id, META_NAME)
     if not os.path.isfile(path):
@@ -152,7 +177,7 @@ def _error_page(message: str, details: list[str] | None = None, status: str = "4
 def _index_page():
     body = f"""
 <h1>旧光盘 ZIP 页名编码修复</h1>
-<p class="muted">上传来自旧光盘的扁平 ZIP（无加密、无子目录，条目为 Stored 或 Deflate），
+<p class="muted">上传来自旧光盘的扁平 ZIP（无加密、无子目录、无数据描述符，条目为 Stored 或 Deflate），
 为未标 UTF-8 的页名选择正确编码，逐页解决重名后下载统一 UTF-8 页名的新 ZIP。</p>
 <form method="post" action="/analyze" enctype="multipart/form-data">
   <h2>1. 选择旧包</h2>
@@ -167,10 +192,13 @@ def _index_page():
 </form>
 <h2>服务规则</h2>
 <ul class="muted">
-<li>仅接收未加密、无子目录的 ZIP，压缩方式支持 Stored 与 Deflate；</li>
-<li>坏包头、归档截断、CRC 不符都会说明原因，且当次不产出成品；</li>
+<li>仅接收未加密、无子目录、无数据描述符的 ZIP，压缩方式支持 Stored 与 Deflate；</li>
+<li>坏魔数、截断、CRC 不符、本地头与目录不符、条目重叠或越界、Deflate 超长或带尾字节，
+    都会说明原因，且当次不产出成品；进程与其他请求不受影响；</li>
 <li>同名页会分组列出，可逐页改名；全部页名唯一后才能下载新 ZIP；</li>
-<li>新 ZIP 统一使用 UTF-8 页名，压缩数据原样复制，每页内容与原条目逐字节一致；</li>
+<li>新 ZIP 统一 UTF-8 页名，本地头直接带 CRC 与尺寸；逐页重新压缩，单页压缩后
+    不超原条目与解压长度，可压的 Stored 页不再占原体积；</li>
+<li>每页解压字节、CRC 与页序与原条目一致；下载均独立流式生成，可多路并发；</li>
 <li>上传上限 {MAX_UPLOAD_BYTES // (1024 * 1024)} MiB，会话保留 1 小时后自动清理。</li>
 </ul>
 """
@@ -194,10 +222,18 @@ def _edit_page(meta: dict, encoding: str, names: list[str], errors: list[str] | 
         if e_dict["utf8_flagged"]:
             tags.append('<span class="tag utf8">UTF-8 标记</span>')
         method = e_dict["method"]
-        tags.append(
-            '<span class="tag stored">Stored</span>' if method == zipx.METHOD_STORED
-            else '<span class="tag">Deflate</span>'
-        )
+        if e_dict.get("original_method") is not None and \
+                e_dict["original_method"] != method:
+            tags.append(
+                '<span class="tag stored">Stored → Deflate</span>'
+                if e_dict["original_method"] == zipx.METHOD_STORED
+                else '<span class="tag">Deflate → Stored</span>'
+            )
+        else:
+            tags.append(
+                '<span class="tag stored">Stored</span>'
+                if method == zipx.METHOD_STORED else '<span class="tag">Deflate</span>'
+            )
         if is_dup:
             tags.append('<span class="pill">同名页 ×%d</span>' % counts[current_name])
         err_html = ""
@@ -262,6 +298,10 @@ def _create_session(cfg: AppConfig) -> str:
     return sid
 
 
+def _discard_session(cfg: AppConfig, sid: str) -> None:
+    shutil.rmtree(os.path.join(cfg.session_dir, sid), ignore_errors=True)
+
+
 def handle_analyze(cfg: AppConfig, environ) -> tuple[str, list, bytes]:
     length = int(environ.get("CONTENT_LENGTH", "0") or 0)
     if length > MAX_UPLOAD_BYTES:
@@ -273,11 +313,11 @@ def handle_analyze(cfg: AppConfig, environ) -> tuple[str, list, bytes]:
         try:
             fields, files = parse_multipart(environ, session_path)
         except MultipartError as exc:
-            shutil.rmtree(session_path, ignore_errors=True)
+            _discard_session(cfg, sid)
             return _error_page(f"上传内容无法解析：{exc}")
 
         if "zipfile" not in files:
-            shutil.rmtree(session_path, ignore_errors=True)
+            _discard_session(cfg, sid)
             return _error_page("请求中缺少 ZIP 文件字段（name=zipfile）")
         tmp_upload, original_filename = files["zipfile"]
         encoding = fields.get("encoding", "gbk").lower()
@@ -291,45 +331,79 @@ def handle_analyze(cfg: AppConfig, environ) -> tuple[str, list, bytes]:
             entries = zipx.parse_zip(upload_path)
             names = _decode_all(entries, encoding)
         except UnicodeDecodeError as exc:
-            os.unlink(upload_path)
+            _discard_session(cfg, sid)
             alt = "cp437" if encoding == "gbk" else "gbk"
             return _error_page(
                 f"按 {encoding.upper()} 解码页名失败：{exc}。"
                 f"请返回改用 {alt.upper()} 重新上传。"
             )
         except ZipError as exc:
-            os.unlink(upload_path)
+            _discard_session(cfg, sid)
             return _error_page(str(exc))
 
         # CRC / Deflate 全量流式校验：任何一页失败，当次无成品
         try:
             zipx.verify_entries(upload_path, entries, encoding)
         except EntryErrorGroup as group:
-            os.unlink(upload_path)
+            _discard_session(cfg, sid)
             details = [
                 f"第 {x.entry_index + 1} 页「{x.name}」：{x}" for x in group.failures
             ]
             return _error_page("一个或多个页条目数据校验未通过（CRC 不符或数据流损坏）。", details)
         except ZipError as exc:
-            os.unlink(upload_path)
+            _discard_session(cfg, sid)
             return _error_page(str(exc))
+
+        # 规范化：可压的 Stored 页转 Deflate，之后删除原包；后续改名/改编码复用该数据包
+        archive_path = os.path.join(session_path, ARCHIVE_NAME)
+        placeholder = [f"page-{i + 1:04d}.bin" for i in range(len(entries))]
+        try:
+            zipx.write_utf8_zip(upload_path, entries, placeholder, archive_path)
+            archive_entries = zipx.parse_zip(archive_path)
+        except (ZipError, EntryErrorGroup) as exc:
+            _discard_session(cfg, sid)
+            return _error_page(f"转换失败：{exc}")
+        finally:
+            # 原始上传不再需要：保留页名原始字节（meta），数据由规范化包提供
+            try:
+                os.unlink(upload_path)
+            except OSError:
+                pass
+        if len(archive_entries) != len(entries):
+            _discard_session(cfg, sid)
+            return _error_page("规范化数据包条目数不符，转换中止")
+
+        archive_meta = []
+        for orig, arc in zip(entries, archive_entries):
+            item = entry_to_dict(arc)
+            # 页名原始字节保留原值（规范化包页名是占位名），供编辑页与编码切换使用
+            item["raw_name"] = orig.raw_name.hex()
+            item["utf8_flagged"] = orig.utf8_flagged
+            item["original_method"] = orig.method
+            item["original_compressed_size"] = orig.compressed_size
+            archive_meta.append(item)
 
         meta = {
             "id": sid,
             "created": time.time(),
             "encoding": encoding,
             "original_filename": original_filename,
-            "entries": [entry_to_dict(e) for e in entries],
+            "archive_size": os.path.getsize(archive_path),
+            "entries": archive_meta,
         }
         save_meta(session_path, meta)
-        return _edit_page(meta, encoding, names)
+        return _edit_page(meta, encoding, _decode_all(entries, encoding))
     except Exception as exc:  # 兜底：保证不泄露堆栈，且清理半成品
-        shutil.rmtree(session_path, ignore_errors=True)
+        _discard_session(cfg, sid)
         return _error_page(f"服务器内部错误：{exc}", status="500 Internal Server Error")
 
 
-def handle_convert(cfg: AppConfig, environ) -> tuple[str, list, bytes]:
-    # 复用 multipart 解析器读取 urlencoded 小表单：手工读取小体积 body
+def _raw_names(meta: dict, encoding: str) -> list[str]:
+    entries = [entry_from_dict(d) for d in meta["entries"]]
+    return _decode_all(entries, encoding)
+
+
+def handle_convert(cfg: AppConfig, environ) -> tuple[str, list, bytes] | "_ZipStream":
     try:
         length = int(environ.get("CONTENT_LENGTH", "0") or 0)
     except ValueError:
@@ -348,9 +422,9 @@ def handle_convert(cfg: AppConfig, environ) -> tuple[str, list, bytes]:
         return _error_page("会话不存在或已过期（会话保留 1 小时），请重新上传。",
                            status="404 Not Found")
     session_path = os.path.join(cfg.session_dir, sid)
-    upload_path = os.path.join(session_path, UPLOAD_NAME)
-    if not os.path.isfile(upload_path):
-        return _error_page("原上传文件已被清理，请重新上传。", status="404 Not Found")
+    archive_path = os.path.join(session_path, ARCHIVE_NAME)
+    if not os.path.isfile(archive_path):
+        return _error_page("会话数据已被清理，请重新上传。", status="404 Not Found")
 
     encoding = form.get("encoding", "gbk").lower()
     if encoding not in zipx.SUPPORTED_ENCODINGS:
@@ -388,26 +462,48 @@ def handle_convert(cfg: AppConfig, environ) -> tuple[str, list, bytes]:
     if any(row_errors):
         return _edit_page(meta, encoding, names, errors=row_errors)
 
-    # 生成 UTF-8 新 ZIP（流式复制压缩字节）
-    output_path = os.path.join(session_path, "converted.zip")
-    try:
-        zipx.write_utf8_zip(upload_path, entries, names, output_path)
-    except ZipError as exc:
-        if os.path.exists(output_path):
-            os.unlink(output_path)
-        return _error_page(str(exc))
-
+    # 流式生成：数据块来自规范化包，页名/头部按本次请求实时拼装
+    archive_entries = [entry_from_dict(d) for d in meta["entries"]]
     download_name = "converted-" + sid[:8] + ".zip"
-    return _file_response(output_path, download_name)
+    return _zip_stream(archive_path, archive_entries, names, download_name)
 
 
-class _FileStream:
-    """WSGI 流式文件响应载体，区别于普通 HTML 字节响应。"""
+def _entry_local_header(e: Entry, name_len: int) -> bytes:
+    import struct
+    return struct.pack(
+        "<4sHHHHHIIIHH",
+        zipx.LOCAL_FILE_SIG, 20, zipx.FLAG_UTF8, e.method, 0, 0x21,
+        e.crc32, e.compressed_size, e.uncompressed_size, name_len, 0,
+    )
 
-    def __init__(self, path: str, download_name: str):
-        self.path = path
-        self.download_name = download_name
-        self.size = os.path.getsize(path)
+
+def _entry_central_header(e: Entry, name_len: int, offset: int) -> bytes:
+    import struct
+    return struct.pack(
+        "<4sHHHHHHIIIHHHHHII",
+        zipx.CENTRAL_DIR_SIG, 0x0314, 20, zipx.FLAG_UTF8, e.method, 0, 0x21,
+        e.crc32, e.compressed_size, e.uncompressed_size, name_len, 0, 0, 0, 0, 0, offset,
+    )
+
+
+def _stream_size(entries: list[Entry], encoded_names: list[bytes]) -> int:
+    total = 22  # EOCD
+    for e, nb in zip(entries, encoded_names):
+        total += 30 + len(nb) + e.compressed_size
+        total += 46 + len(nb)
+    return total
+
+
+class _ZipStream:
+    """WSGI 流式 ZIP 响应：每次请求独立拼装，连续慢读多路互不干扰。"""
+
+    def __init__(self, archive_path: str, entries: list[Entry], names: list[str],
+                 download_name: str):
+        encoded = [n.encode("utf-8") for n in names]
+        self.archive_path = archive_path
+        self.entries = entries
+        self.names = encoded
+        self.size = _stream_size(entries, encoded)
         self.headers = [
             ("Content-Type", "application/zip"),
             ("Content-Length", str(self.size)),
@@ -415,26 +511,45 @@ class _FileStream:
              f"attachment; filename*=UTF-8''{quote(download_name)}; "
              f'filename="{download_name}"'),
             ("X-Content-Type-Options", "nosniff"),
+            ("Cache-Control", "no-store"),
         ]
 
     def __iter__(self):
-        try:
-            with open(self.path, "rb") as f:
-                while True:
-                    chunk = f.read(zipx.CHUNK_SIZE)
+        with open(self.archive_path, "rb") as f:
+            local_offsets: list[int] = []
+            offset = 0
+            for e, nb in zip(self.entries, self.names):
+                local_offsets.append(offset)
+                yield _entry_local_header(e, len(nb))
+                yield nb
+                f.seek(e.data_offset)
+                remaining = e.compressed_size
+                while remaining > 0:
+                    chunk = f.read(min(zipx.CHUNK_SIZE, remaining))
                     if not chunk:
-                        break
+                        raise IOError("规范化数据包在下载时被截断")
+                    remaining -= len(chunk)
                     yield chunk
-        finally:
-            # 发送完成后清理成品（原上传随会话 TTL 清理）
-            try:
-                os.unlink(self.path)
-            except OSError:
-                pass
+                offset += 30 + len(nb) + e.compressed_size
+            cd_offset = offset
+            for e, nb, local_offset in zip(self.entries, self.names, local_offsets):
+                yield _entry_central_header(e, len(nb), local_offset)
+                yield nb
+                offset += 46 + len(nb)
+            import struct
+            yield struct.pack(
+                "<4sHHHHIIH",
+                zipx.EOCD_SIG, 0, 0, len(self.entries), len(self.entries),
+                offset - cd_offset, cd_offset, 0,
+            )
 
 
-def _file_response(path: str, download_name: str) -> "_FileStream":
-    return _FileStream(path, download_name)
+def _zip_stream(archive_path: str, entries: list[Entry], names: list[str],
+                download_name: str) -> "_ZipStream":
+    return _ZipStream(archive_path, entries, names, download_name)
+
+
+# ---------------------------------------------------------------- WSGI 入口
 
 
 # ---------------------------------------------------------------- WSGI 入口
@@ -445,11 +560,12 @@ class Application:
 
     def __call__(self, environ, start_response):
         method = environ.get("REQUEST_METHOD", "GET")
+        if method == "HEAD":
+            method = "GET"  # 响应体由 HTTP 适配器丢弃，仅返回头部
         path = environ.get("PATH_INFO", "/")
         try:
             if path == "/health":
-                status = "200 OK"
-                start_response(status, [("Content-Type", "text/plain; charset=utf-8")])
+                start_response("200 OK", [("Content-Type", "text/plain; charset=utf-8")])
                 return [b"ok\n"]
             if path == "/" and method == "GET":
                 status, headers, body = _index_page()
@@ -467,16 +583,15 @@ class Application:
                     encoding = qs.get("enc", [meta.get("encoding", "gbk")])[0].lower()
                     if encoding not in zipx.SUPPORTED_ENCODINGS:
                         encoding = meta.get("encoding", "gbk")
-                    entries = [entry_from_dict(d) for d in meta["entries"]]
                     try:
-                        names = _decode_all(entries, encoding)
+                        names = _raw_names(meta, encoding)
                     except UnicodeDecodeError:
-                        names = _decode_all(entries, meta.get("encoding", "gbk"))
+                        names = _raw_names(meta, meta.get("encoding", "gbk"))
                         encoding = meta.get("encoding", "gbk")
                     status, headers, body = _edit_page(meta, encoding, names)
             elif path == "/convert" and method == "POST":
                 result = handle_convert(self.cfg, environ)
-                if isinstance(result, _FileStream):
+                if isinstance(result, _ZipStream):
                     start_response("200 OK", result.headers)
                     return result
                 status, headers, body = result

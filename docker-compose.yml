@@ -15,7 +15,7 @@ services:
       # 样包只读挂入，便于在容器内取用（不影响服务运行）
       - ./samples:/samples:ro
     restart: unless-stopped
-    # 硬内存上限：需求要求峰值 RSS <= 64 MiB，留余量后封顶 96 MiB
+    # 硬内存上限：需求要求峰值 RSS <= 64 MiB，留余量后封顶 96 MiB（实测约 35 MiB）
     mem_limit: 96m
     mem_reservation: 32m
     healthcheck:

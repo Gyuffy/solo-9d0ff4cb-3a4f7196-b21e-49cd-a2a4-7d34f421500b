@@ -1,5 +1,5 @@
 # 旧光盘 ZIP 页名编码修复服务
-# 纯 Python 标准库实现，无第三方运行时依赖，镜像体积与 RSS 占用最小。
+# 纯 Python 标准库实现（线程化 HTTP 服务），无第三方运行时依赖。
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \

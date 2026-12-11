@@ -4,5 +4,6 @@ data/
 *.tmp
 .DS_Store
 
-# 样包为生成产物（每份约 96 MiB），用 tools/make_samples.py 重新生成
+# 样包与坏包为生成产物（混合包约 67 MiB + 若干坏包），用 tools/make_samples.py 重新生成
 samples/*.zip
+samples/bad/

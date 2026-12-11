@@ -1,10 +1,21 @@
 """流式 ZIP 读取 / 重写工具（仅依赖标准库）。
 
 设计约束：
-- 输入 ZIP 不加密、无子目录，仅支持 Stored(0) 与 Deflate(8)；
-- 全流程按 64 KiB 分块处理，整包大小不进入内存；
-- 输出 ZIP 统一 UTF-8 页名，压缩方法与原始压缩字节原样复制，
-  因此解压后的每页内容与原条目逐字节一致（CRC 也保持不变）。
+- 输入 ZIP 不加密、无子目录、无数据描述符，仅支持 Stored(0) 与 Deflate(8)；
+- 全流程按固定小块读取，整包大小不进入内存；
+- **转换时逐页重新压缩**：Stored 页可压缩时转 Deflate（zlib 级别 1、
+  内存级别 1），压缩结果一旦超过原条目或解压长度立即回退 Stored；
+  Deflate 页在不超解压长度且能在内存中校验时原样搬运，更大时重压缩。
+  因此转换后不会出现“压缩后反而更大的页”，可压的 Stored 页不再占原体积；
+- 输出本地头内直接带 CRC 与尺寸（不使用数据描述符），页序、每页解压
+  字节与 CRC 与原条目一致。
+
+若干结构性防御：
+- EOCD / 中心目录偏移按文件末尾反推，声明长度必须与文件末尾吻合；
+- 条目数据区必须落在中心目录之前，且区间互不重叠；
+- Deflate 必须完整结束、恰好用尽声明的压缩字节、不多带尾字节，
+  并且解压总量不超过声明长度；解压单次输出受 max_length 限流，
+  高压缩比坏流不会撑高内存。
 """
 
 from __future__ import annotations
@@ -24,10 +35,20 @@ METHOD_STORED = 0
 METHOD_DEFLATED = 8
 _SUPPORTED_METHODS = (METHOD_STORED, METHOD_DEFLATED)
 MAX_NAME_BYTES = 65535
-CHUNK_SIZE = 64 * 1024
+# 内存/IO 分块：16 KiB，压测下峰值 RSS 更低
+CHUNK_SIZE = 16 * 1024
 # EOCD 固定部分 22 字节 + 注释最长 65535 字节
 MAX_EOCD_SCAN = 22 + 65535
 FLAG_UTF8 = 0x0800
+FLAG_ENCRYPTED = 0x0001
+FLAG_DATA_DESCRIPTOR = 0x0008
+
+# 重新压缩参数：内存最小化（窗口 512 字节，哈希表 256 项）
+_RE_DEFLATE_LEVEL = 1
+_RE_DEFLATE_MEM_LEVEL = 1
+# 单条目压缩字节可一次性读入内存的上限；更大的 Deflate 条目改走重压缩，
+# 避免一次持有数 MiB 压缩数据。混合样包的 Deflate 页约 30 KiB，远低于此值。
+MAX_INMEM_COMPRESSED = 2 * 1024 * 1024
 
 
 class ZipError(Exception):
@@ -70,16 +91,22 @@ def _read_exact(f, size: int, what: str) -> bytes:
     return data
 
 
-def _find_eocd(f) -> int:
-    """在文件尾部扫描 EOCD 记录，返回其偏移。"""
-    file_size = f.seek(0, os.SEEK_END)
+def _find_eocd(f, file_size: int) -> int:
+    """在文件尾部扫描 EOCD 记录，返回其偏移（仅接受声明长度与文件末尾一致的记录）。"""
     scan_size = min(file_size, MAX_EOCD_SCAN)
     f.seek(file_size - scan_size)
     tail = f.read(scan_size)
-    pos = tail.rfind(EOCD_SIG)
-    if pos < 0:
-        raise ZipError("找不到 ZIP 结束记录（EOCD），文件不是有效的 ZIP 或已被截断")
-    return file_size - scan_size + pos
+    pos = len(tail)
+    while True:
+        pos = tail.rfind(EOCD_SIG, 0, pos)
+        if pos < 0:
+            raise ZipError(
+                "找不到有效的 ZIP 结束记录（EOCD），文件不是有效的 ZIP 或已被截断"
+            )
+        if pos + 22 <= len(tail):
+            comment_len = struct.unpack("<H", tail[pos + 20:pos + 22])[0]
+            if file_size - scan_size + pos + 22 + comment_len == file_size:
+                return file_size - scan_size + pos
 
 
 def parse_zip(path: str) -> list[Entry]:
@@ -92,7 +119,7 @@ def parse_zip(path: str) -> list[Entry]:
         raise ZipError("文件过小，不可能是完整的 ZIP（缺少结束记录）")
 
     with open(path, "rb") as f:
-        eocd_offset = _find_eocd(f)
+        eocd_offset = _find_eocd(f, file_size)
         f.seek(eocd_offset)
         eocd = f.read(22)
         if len(eocd) != 22 or eocd[:4] != EOCD_SIG:
@@ -103,7 +130,7 @@ def parse_zip(path: str) -> list[Entry]:
             _disk_with_cd,
             entries_on_disk,
             total_entries,
-            _cd_size,
+            cd_size,
             cd_offset,
             comment_len,
         ) = struct.unpack("<4sHHHHIIH", eocd)
@@ -113,14 +140,12 @@ def parse_zip(path: str) -> list[Entry]:
             raise ZipError("不支持分卷 ZIP（多磁盘归档）")
         if entries_on_disk != total_entries:
             raise ZipError("不支持分卷 ZIP（条目分布在多个磁盘上）")
-        if total_entries == 0xFFFFFFFF or cd_offset == 0xFFFFFFFF:
+        if total_entries == 0xFFFF or cd_size == 0xFFFFFFFF or cd_offset == 0xFFFFFFFF:
             raise ZipError("不支持 ZIP64 格式归档")
         if total_entries == 0:
             raise ZipError("ZIP 中没有任何页条目")
-        if eocd_offset + 22 + comment_len != file_size:
-            raise ZipError("EOCD 注释长度与文件实际大小不符，归档可能已截断或损坏")
-        if cd_offset >= file_size:
-            raise ZipError("中心目录偏移超出文件范围，归档已截断")
+        if cd_offset + cd_size != eocd_offset:
+            raise ZipError("中心目录长度/偏移与 EOCD 声明不符，归档结构已损坏")
 
         f.seek(cd_offset)
         entries: list[Entry] = []
@@ -153,7 +178,7 @@ def parse_zip(path: str) -> list[Entry]:
                 local_offset,
             ) = struct.unpack("<4sHHHHHHIIIHHHHHII", header)
 
-            if flags & 0x0001:
+            if flags & FLAG_ENCRYPTED:
                 raise ZipError(f"第 {idx + 1} 个条目已加密，本服务不接收加密 ZIP")
             if _disk_start != 0:
                 raise ZipError("不支持分卷 ZIP（条目起始磁盘号非 0）")
@@ -162,7 +187,7 @@ def parse_zip(path: str) -> list[Entry]:
                     f"第 {idx + 1} 个条目使用了不支持的压缩方式（编码 {method}），"
                     "仅支持 Stored 与 Deflate"
                 )
-            if flags & 0x0008:
+            if flags & FLAG_DATA_DESCRIPTOR:
                 raise ZipError(
                     f"第 {idx + 1} 个条目使用数据描述符（data descriptor），"
                     "本服务要求包头中包含完整尺寸与 CRC"
@@ -208,12 +233,14 @@ def parse_zip(path: str) -> list[Entry]:
             raise ZipError("中心目录实际长度与 EOCD 声明不符，归档结构已损坏")
 
         # 逐个校验本地文件头，并定位数据区
-        _validate_local_headers(f, entries, file_size)
+        _validate_local_headers(f, entries, file_size, cd_offset)
 
     return entries
 
 
-def _validate_local_headers(f, entries: list[Entry], file_size: int) -> None:
+def _validate_local_headers(
+    f, entries: list[Entry], file_size: int, cd_offset: int
+) -> None:
     for e in entries:
         f.seek(e.local_header_offset)
         header = f.read(30)
@@ -237,8 +264,13 @@ def _validate_local_headers(f, entries: list[Entry], file_size: int) -> None:
             local_extra_len,
         ) = struct.unpack("<4sHHHHHIIIHH", header)
 
-        if local_flags & 0x0001:
+        if local_flags & FLAG_ENCRYPTED:
             raise ZipError(f"第 {e.index + 1} 个条目已加密，本服务不接收加密 ZIP")
+        if local_flags & FLAG_DATA_DESCRIPTOR:
+            raise ZipError(
+                f"第 {e.index + 1} 个条目的本地头使用数据描述符（data descriptor），"
+                "本服务要求包头中包含完整尺寸与 CRC"
+            )
         if local_method != e.method:
             raise ZipError(
                 f"第 {e.index + 1} 个条目的本地头压缩方式与中心目录不一致"
@@ -248,9 +280,24 @@ def _validate_local_headers(f, entries: list[Entry], file_size: int) -> None:
                 f"第 {e.index + 1} 个条目的本地头 CRC/尺寸与中心目录不一致，包头已损坏"
             )
         data_offset = e.local_header_offset + 30 + local_name_len + local_extra_len
-        if data_offset + e.compressed_size > file_size:
-            raise ZipError(f"第 {e.index + 1} 个条目的数据区超出文件末尾，归档已截断")
+        data_end = data_offset + e.compressed_size
+        # 条目数据必须位于中心目录之前，否则会与目录/其它条目区间重叠
+        if data_end > cd_offset:
+            raise ZipError(
+                f"第 {e.index + 1} 个条目的数据区超出文件末尾或与中心目录重叠，"
+                "归档已截断或损坏"
+            )
         e.data_offset = data_offset
+
+    # 条目区间不允许重叠（本地头 + 数据区整体互斥）
+    ordered = sorted(entries, key=lambda x: x.local_header_offset)
+    prev_end = -1
+    for e in ordered:
+        if e.local_header_offset < prev_end:
+            raise ZipError(
+                f"第 {e.index + 1} 个条目的本地头数据区与前一页重叠，归档结构已损坏"
+            )
+        prev_end = e.data_offset + e.compressed_size
 
 
 def decode_name(entry: Entry, fallback_encoding: str) -> str:
@@ -271,6 +318,141 @@ def decode_name(entry: Entry, fallback_encoding: str) -> str:
     return entry.raw_name.decode(fallback_encoding, errors="strict")
 
 
+class _EntryTracker:
+    """逐条目的流式计数器：解压总量、压缩总量、CRC，以及长度上限检查。"""
+
+    __slots__ = ("entry", "display", "crc", "uncomp_total", "comp_total",
+                 "max_uncompressed", "max_compressed")
+
+    def __init__(self, entry: Entry, display: str):
+        self.entry = entry
+        self.display = display
+        self.crc = 0
+        self.uncomp_total = 0
+        self.comp_total = 0
+        self.max_uncompressed = entry.uncompressed_size
+        self.max_compressed = entry.compressed_size
+
+    def add_uncompressed(self, data: bytes) -> None:
+        self.uncomp_total += len(data)
+        if self.uncomp_total > self.max_uncompressed:
+            raise EntryError(
+                f"解压后字节数已超过包头声明的 {self.max_uncompressed} 字节",
+                self.entry.index,
+                self.display,
+            )
+        self.crc = zlib.crc32(data, self.crc)
+
+    def add_compressed(self, n: int) -> None:
+        self.comp_total += n
+        if self.comp_total > self.max_compressed:
+            raise EntryError(
+                "压缩流使用的字节数超过包头声明的压缩尺寸（存在多余尾字节）",
+                self.entry.index,
+                self.display,
+            )
+
+    def finish(self, deflated: bool) -> None:
+        if deflated:
+            if self.uncomp_total != self.entry.uncompressed_size:
+                raise EntryError(
+                    f"解压后尺寸为 {self.uncomp_total} 字节，"
+                    f"与包头声明的 {self.entry.uncompressed_size} 字节不符",
+                    self.entry.index,
+                    self.display,
+                )
+        if self.crc & 0xFFFFFFFF != self.entry.crc32:
+            raise EntryError(
+                f"CRC 校验不符：包头记录 0x{self.entry.crc32:08X}，"
+                f"实际计算 0x{self.crc & 0xFFFFFFFF:08X}",
+                self.entry.index,
+                self.display,
+            )
+
+
+def _iter_raw(src, entry: Entry, tracker: "_EntryTracker"):
+    """按块产出条目的「解压后原始字节」，同时完成全部数据校验。
+
+    校验项：解压总量不超过声明长度、Deflate 必须完整结束且恰好用尽声明
+    的压缩字节（不许多带尾字节）、CRC 与包头一致。任何数据问题抛出
+    :class:`EntryError`，结构性截断抛出 :class:`ZipError`。
+
+    解压使用 ``max_length`` 限流，单次输出上限为「剩余可产出字节 + 1」，
+    即便遇到高压缩比垃圾流，内存占用也只与声明的解压长度相关。
+    """
+    remaining = entry.compressed_size
+    if entry.method == METHOD_STORED:
+        while remaining > 0:
+            chunk = src.read(min(CHUNK_SIZE, remaining))
+            if not chunk:
+                raise ZipError(
+                    f"第 {entry.index + 1} 个条目数据被截断，缺少 {remaining} 字节"
+                )
+            remaining -= len(chunk)
+            tracker.add_compressed(len(chunk))
+            tracker.add_uncompressed(chunk)
+            yield chunk
+        tracker.finish(deflated=False)
+        return
+
+    decomp = zlib.decompressobj(-15)
+    eof = False
+    while remaining > 0 and not eof:
+        chunk = src.read(min(CHUNK_SIZE, remaining))
+        if not chunk:
+            raise ZipError(
+                f"第 {entry.index + 1} 个条目压缩数据被截断，缺少 {remaining} 字节"
+            )
+        remaining -= len(chunk)
+        pending = chunk
+        while pending or not eof:
+            # 单次输出同时受「剩余声明字节 + 1」与分块大小限制：高压缩比流
+            # 也不会一次解出整页，内存始终只有几块 16 KiB。
+            allowed = min(CHUNK_SIZE,
+                          max(1, entry.uncompressed_size - tracker.uncomp_total + 1))
+            try:
+                out = decomp.decompress(pending, allowed)
+            except zlib.error as exc:
+                raise EntryError(
+                    f"Deflate 流损坏，无法解压：{exc}", entry.index, tracker.display
+                )
+            if decomp.eof:
+                consumed = len(pending) - len(decomp.unused_data)
+                tracker.add_compressed(consumed)
+                tracker.add_uncompressed(out)
+                if out:
+                    yield out
+                # 流在声明的压缩尺寸内提前结束：剩余输入或剩余声明字节都是尾随数据
+                if decomp.unused_data or remaining > 0:
+                    raise EntryError(
+                        "Deflate 流提前结束且带尾随字节，数据已损坏",
+                        entry.index,
+                        tracker.display,
+                    )
+                eof = True
+                break
+            new_pending = decomp.unconsumed_tail
+            consumed = len(pending) - len(new_pending)
+            tracker.add_compressed(consumed)
+            tracker.add_uncompressed(out)
+            if out:
+                yield out
+            if not new_pending:
+                break
+            if not out and consumed == 0:
+                raise EntryError(
+                    "Deflate 流无法推进，数据已损坏", entry.index, tracker.display
+                )
+            pending = new_pending
+    if not eof:
+        raise EntryError(
+            "Deflate 流未正常结束（数据被截断或压缩尺寸声明不符）",
+            entry.index,
+            tracker.display,
+        )
+    tracker.finish(deflated=True)
+
+
 def verify_entries(path: str, entries: list[Entry], fallback_encoding: str) -> None:
     """流式校验全部条目的 CRC 与 Deflate 完整性。
 
@@ -280,75 +462,15 @@ def verify_entries(path: str, entries: list[Entry], fallback_encoding: str) -> N
     failures: list[EntryError] = []
     with open(path, "rb") as f:
         for e in entries:
+            display = _safe_display_name(e, fallback_encoding)
+            tracker = _EntryTracker(e, display)
             try:
-                display = _safe_display_name(e, fallback_encoding)
                 f.seek(e.data_offset)
-                remaining = e.compressed_size
-                crc = 0
-                if e.method == METHOD_STORED:
-                    while remaining > 0:
-                        chunk = f.read(min(CHUNK_SIZE, remaining))
-                        if not chunk:
-                            raise ZipError(
-                                f"第 {e.index + 1} 个条目数据被截断，"
-                                f"缺少 {remaining} 字节"
-                            )
-                        remaining -= len(chunk)
-                        crc = zlib.crc32(chunk, crc)
-                else:
-                    decomp = zlib.decompressobj(-15)  # 原始 Deflate 流
-                    uncomp_total = 0
-                    while remaining > 0:
-                        chunk = f.read(min(CHUNK_SIZE, remaining))
-                        if not chunk:
-                            raise ZipError(
-                                f"第 {e.index + 1} 个条目压缩数据被截断，"
-                                f"缺少 {remaining} 字节"
-                            )
-                        remaining -= len(chunk)
-                        try:
-                            out = decomp.decompress(chunk)
-                        except zlib.error as exc:
-                            raise EntryError(
-                                f"Deflate 流损坏，无法解压：{exc}",
-                                e.index,
-                                display,
-                            )
-                        uncomp_total += len(out)
-                        crc = zlib.crc32(out, crc)
-                    try:
-                        tail = decomp.flush()
-                    except zlib.error as exc:
-                        raise EntryError(
-                            f"Deflate 流损坏，无法完成解压：{exc}",
-                            e.index,
-                            display,
-                        )
-                    uncomp_total += len(tail)
-                    crc = zlib.crc32(tail, crc)
-                    if not decomp.eof:
-                        raise EntryError(
-                            "Deflate 流提前结束，数据已损坏",
-                            e.index,
-                            display,
-                        )
-                    if uncomp_total != e.uncompressed_size:
-                        raise EntryError(
-                            f"解压后尺寸为 {uncomp_total} 字节，"
-                            f"与包头声明的 {e.uncompressed_size} 字节不符",
-                            e.index,
-                            display,
-                        )
-                if crc != e.crc32:
-                    raise EntryError(
-                        f"CRC 校验不符：包头记录 0x{e.crc32:08X}，"
-                        f"实际计算 0x{crc & 0xFFFFFFFF:08X}",
-                        e.index,
-                        display,
-                    )
+                for _chunk in _iter_raw(f, e, tracker):
+                    pass
             except EntryError as exc:
                 failures.append(exc)
-            except ZipError as exc:
+            except ZipError:
                 # 截断属于整包级失败：直接终止，不产出成品
                 raise
     if failures:
@@ -383,13 +505,177 @@ def validate_new_name(name: str, index: int) -> str | None:
     return None
 
 
+class _Rewind(Exception):
+    """内部信号：重压缩结果超出上限，回退为 Stored 并重写该页数据。"""
+
+
+def _recompress_raw(src, entry: Entry, dst, data_start: int,
+                    limit: int) -> tuple[int, int]:
+    """把条目的解压字节重新压缩写入 dst；超出 limit 则回退为 Stored。"""
+    written = 0
+    try:
+        tracker = _EntryTracker(entry, _safe_display_name(entry, "gbk"))
+        compressor = zlib.compressobj(
+            _RE_DEFLATE_LEVEL, zlib.DEFLATED, -15, _RE_DEFLATE_MEM_LEVEL
+        )
+        src.seek(entry.data_offset)
+        for chunk in _iter_raw(src, entry, tracker):
+            blob = compressor.compress(chunk)
+            if blob:
+                written += len(blob)
+                if written > limit:
+                    raise _Rewind
+                dst.write(blob)
+        blob = compressor.flush()
+        if blob:
+            written += len(blob)
+            if written > limit:
+                raise _Rewind
+            dst.write(blob)
+        return METHOD_DEFLATED, written
+    except _Rewind:
+        _truncate_to(dst, data_start)
+        src.seek(entry.data_offset)
+        tracker = _EntryTracker(entry, _safe_display_name(entry, "gbk"))
+        for chunk in _iter_raw(src, entry, tracker):
+            dst.write(chunk)
+        return METHOD_STORED, entry.uncompressed_size
+    except BaseException:
+        # 数据错误/截断等：已写入的部分作废，避免残留半条数据
+        _truncate_to(dst, data_start)
+        raise
+
+
+def _rewrite_entry(src, entry: Entry, dst, data_start: int) -> tuple[int, int]:
+    """逐页重写，保证「压缩后不超原条目且不超解压长度」。
+
+    - Deflate 页：原压缩字节不超解压长度且能原样校验时直接复制（逐字节保真）；
+      否则重压缩，压缩结果超过解压长度就回退 Stored。
+    - Stored 页：内容可压缩时转为 Deflate；压缩结果一旦超过原条目
+      （原条目尺寸即解压长度）就回退 Stored。
+    """
+    limit = entry.compressed_size if entry.method == METHOD_STORED \
+        else entry.uncompressed_size
+    if entry.method == METHOD_DEFLATED and entry.compressed_size <= limit:
+        try:
+            _copy_deflated(src, entry, dst)
+            return METHOD_DEFLATED, entry.compressed_size
+        except _Rewind:
+            _truncate_to(dst, data_start)
+    if entry.uncompressed_size == 0:
+        return METHOD_STORED, 0
+    return _recompress_raw(src, entry, dst, data_start, limit)
+
+
+def _copy_deflated(src, entry: Entry, dst) -> None:
+    """完整解压校验原 Deflate 流（CRC/尺寸/尾字节）后，原样写出压缩字节。
+
+    不能只凭结构校验就搬运压缩字节：若流本身已损坏，转换产物会把损坏带到
+    新包。这里一次性读出压缩字节、以流式解压校验，通过后才写出。
+    单条目压缩字节受内存限制：仅当不超过 MAX_INMEM_COMPRESSED 时原样保留，
+    更大的条目改走重压缩路径（避免持有整块压缩数据）。
+
+    返回 None；校验失败抛出 EntryError。
+    """
+    if entry.compressed_size > MAX_INMEM_COMPRESSED:
+        raise _Rewind  # 交给调用方重压缩，避免整条压缩字节入内存
+    src.seek(entry.data_offset)
+    blob = src.read(entry.compressed_size)
+    if len(blob) != entry.compressed_size:
+        raise ZipError(f"第 {entry.index + 1} 个条目数据被截断，转换中止")
+    tracker = _EntryTracker(entry, _safe_display_name(entry, "gbk"))
+    _verify_deflate_buffer(blob, entry, tracker)
+    dst.write(blob)
+
+
+def _verify_deflate_buffer(blob: bytes, entry: Entry, tracker: "_EntryTracker") -> None:
+    """以增量方式校验一段完整的 Deflate 压缩字节。"""
+    decomp = zlib.decompressobj(-15)
+    data = blob
+    while True:
+        allowed = min(CHUNK_SIZE,
+                      max(1, entry.uncompressed_size - tracker.uncomp_total + 1))
+        try:
+            out = decomp.decompress(data, allowed)
+        except zlib.error as exc:
+            raise EntryError(f"Deflate 流损坏，无法解压：{exc}", entry.index, tracker.display)
+        if decomp.eof:
+            consumed = len(data) - len(decomp.unused_data)
+            tracker.add_compressed(consumed)
+            tracker.add_uncompressed(out)
+            if decomp.unused_data:
+                raise EntryError("Deflate 流提前结束且带尾随字节，数据已损坏",
+                                 entry.index, tracker.display)
+            tracker.finish(deflated=True)
+            return
+        tail = decomp.unconsumed_tail
+        tracker.add_compressed(len(data) - len(tail))
+        tracker.add_uncompressed(out)
+        if not tail:
+            raise EntryError("Deflate 流未正常结束（数据被截断或压缩尺寸声明不符）",
+                             entry.index, tracker.display)
+        data = tail
+
+
+def _truncate_to(dst, offset: int) -> None:
+    dst.seek(offset)
+    dst.truncate()
+
+
+def _write_local_header(dst, method: int, crc: int, comp: int, uncomp: int, name_len: int) -> None:
+    dst.write(struct.pack(
+        "<4sHHHHHIIIHH",
+        LOCAL_FILE_SIG,
+        20,          # 解压所需版本
+        FLAG_UTF8,   # 统一标记 UTF-8
+        method,
+        0,           # DOS 时间
+        0x21,        # DOS 日期（1980-01-01）
+        crc,
+        comp,
+        uncomp,
+        name_len,
+        0,           # 无额外字段
+    ))
+
+
+def _write_central_record(dst, e: Entry, name_len: int, comp: int, uncomp: int,
+                          method: int, offset: int) -> None:
+    dst.write(struct.pack(
+        "<4sHHHHHHIIIHHHHHII",
+        CENTRAL_DIR_SIG,
+        0x0314,      # 类 Unix / 版本 20
+        20,
+        FLAG_UTF8,
+        method,
+        0,
+        0x21,
+        e.crc32,
+        comp,
+        uncomp,
+        name_len,
+        0,
+        0,
+        0,
+        0,
+        0,
+        offset,
+    ))
+
+
 def write_utf8_zip(
     src_path: str,
     entries: list[Entry],
     new_names: list[str],
     dst_path: str,
 ) -> None:
-    """以流式方式重写 ZIP：新页名统一 UTF-8，压缩数据原样搬运。"""
+    """以流式方式重写 ZIP：新页名统一 UTF-8，逐页重新压缩。
+
+    - Deflate 页：原压缩字节不超过解压长度时原样复制（保持逐字节一致）；
+      否则重新压缩，压缩结果超过该页解压长度即回退为 Stored。
+    - Stored 页：尝试转为 Deflate，压缩结果一旦超过原条目（即原尺寸）就回退 Stored。
+    - 页序、每页解压字节与 CRC 保持不变；本地头直接带 CRC/尺寸。
+    """
     if len(entries) != len(new_names):
         raise ZipError("内部错误：条目数与新页名数不一致")
     encoded_names = [n.encode("utf-8") for n in new_names]
@@ -397,68 +683,35 @@ def write_utf8_zip(
         if len(raw) > MAX_NAME_BYTES:
             raise ZipError(f"第 {i + 1} 页的 UTF-8 页名超长")
 
-    central_records: list[tuple[Entry, bytes, int]] = []
+    central_records: list[tuple[Entry, bytes, int, int, int]] = []
     with open(src_path, "rb") as src, open(dst_path, "wb") as dst:
         for entry, name_bytes in zip(entries, encoded_names):
             new_offset = dst.tell()
-            local_header = struct.pack(
-                "<4sHHHHHIIIHH",
-                LOCAL_FILE_SIG,
-                20,                      # 解压所需版本
-                FLAG_UTF8,               # 统一标记 UTF-8
-                entry.method,
-                0,                       # DOS 时间
-                0x21,                    # DOS 日期（1980-01-01）
-                entry.crc32,
-                entry.compressed_size,
-                entry.uncompressed_size,
-                len(name_bytes),
-                0,                       # 无额外字段
-            )
-            dst.write(local_header)
+            # 占位写入本地头，数据写完后回填真实方法/尺寸
+            _write_local_header(dst, entry.method, entry.crc32, 0, 0,
+                                len(name_bytes))
             dst.write(name_bytes)
+            data_start = dst.tell()
 
-            # 压缩字节原样复制（Stored / Deflate 均适用），CRC 保持不变
-            src.seek(entry.data_offset)
-            remaining = entry.compressed_size
-            while remaining > 0:
-                chunk = src.read(min(CHUNK_SIZE, remaining))
-                if not chunk:
-                    raise ZipError(
-                        f"第 {entry.index + 1} 个条目数据被截断，转换中止"
-                    )
-                remaining -= len(chunk)
-                dst.write(chunk)
+            method, comp_size = _rewrite_entry(src, entry, dst, data_start)
 
-            central_records.append((entry, name_bytes, new_offset))
+            data_end = dst.tell()
+            dst.seek(new_offset)
+            _write_local_header(dst, method, entry.crc32, comp_size,
+                                entry.uncompressed_size, len(name_bytes))
+            dst.seek(data_end)
+            central_records.append(
+                (entry, name_bytes, new_offset, comp_size, method)
+            )
 
         cd_offset = dst.tell()
-        for entry, name_bytes, new_offset in central_records:
-            cd_header = struct.pack(
-                "<4sHHHHHHIIIHHHHHII",
-                CENTRAL_DIR_SIG,
-                0x0314,                  # 类 Unix / 版本 20
-                20,
-                FLAG_UTF8,
-                entry.method,
-                0,
-                0x21,
-                entry.crc32,
-                entry.compressed_size,
-                entry.uncompressed_size,
-                len(name_bytes),
-                0,
-                0,
-                0,
-                0,
-                0,
-                new_offset,
-            )
-            dst.write(cd_header)
+        for entry, name_bytes, new_offset, comp_size, method in central_records:
+            _write_central_record(dst, entry, len(name_bytes), comp_size,
+                                  entry.uncompressed_size, method, new_offset)
             dst.write(name_bytes)
         cd_size = dst.tell() - cd_offset
 
-        eocd = struct.pack(
+        dst.write(struct.pack(
             "<4sHHHHIIH",
             EOCD_SIG,
             0,
@@ -468,7 +721,6 @@ def write_utf8_zip(
             cd_size,
             cd_offset,
             0,
-        )
-        dst.write(eocd)
+        ))
         dst.flush()
         os.fsync(dst.fileno())
