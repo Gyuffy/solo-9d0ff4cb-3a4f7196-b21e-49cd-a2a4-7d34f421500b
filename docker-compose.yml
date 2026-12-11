@@ -1,0 +1,29 @@
+services:
+  web:
+    build: .
+    image: archive-zip-encoding-fix:latest
+    container_name: archive-zip-fix
+    ports:
+      - "8000:8000"
+    environment:
+      APP_DATA_DIR: /data
+      APP_HOST: 0.0.0.0
+      APP_PORT: "8000"
+    volumes:
+      # 上传文件与会话持久化到命名卷，容器重建不丢进行中的会话
+      - archive-data:/data
+      # 样包只读挂入，便于在容器内取用（不影响服务运行）
+      - ./samples:/samples:ro
+    restart: unless-stopped
+    # 硬内存上限：需求要求峰值 RSS <= 64 MiB，留余量后封顶 96 MiB
+    mem_limit: 96m
+    mem_reservation: 32m
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).status==200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+volumes:
+  archive-data:

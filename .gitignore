@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+data/
+*.tmp
+.DS_Store
+
+# 样包为生成产物（每份约 96 MiB），用 tools/make_samples.py 重新生成
+samples/*.zip
